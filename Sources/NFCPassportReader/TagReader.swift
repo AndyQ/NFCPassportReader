@@ -62,7 +62,9 @@ public class TagReader {
         
         let cmd = NFCISO7816APDU(instructionClass: 00, instructionCode: 0x88, p1Parameter: 0, p2Parameter: 0, data: randNonce, expectedResponseLength: responseLength)
 
-        return try await send( cmd: cmd, useExtendedMode: useExtendedMode )
+        // In extended mode we ask for up to 65535 bytes, so a compliant chip returns the (shorter) signature
+        // with the warning 62 82 ("end of file reached before reading Le bytes") instead of 90 00.
+        return try await send( cmd: cmd, useExtendedMode: useExtendedMode, acceptEndOfDataWarning: useExtendedMode )
     }
 
     func doMutualAuthentication( cmdData : Data ) async throws -> ResponseAPDU{
@@ -269,7 +271,9 @@ public class TagReader {
         return try await send( cmd: cmd )
     }
 
-    func send( cmd: NFCISO7816APDU, useExtendedMode : Bool = false ) async throws -> ResponseAPDU {
+    /// - Parameter acceptEndOfDataWarning: treat SW 62 82 (end of file/record reached before reading Le bytes) with
+    ///   response data as success. It is a warning (ISO/IEC 7816-4), the returned data is valid – it is just shorter than Le.
+    func send( cmd: NFCISO7816APDU, useExtendedMode : Bool = false, acceptEndOfDataWarning : Bool = false ) async throws -> ResponseAPDU {
         PassportLog.tagReader.debug(
             "Sending APDU",
             content: ReaderTracer.hex(encode(cmd)),
@@ -341,6 +345,11 @@ public class TagReader {
 
         }
         
+        if acceptEndOfDataWarning && rep.sw1 == 0x62 && rep.sw2 == 0x82 && !rep.data.isEmpty {
+            PassportLog.tagReader.debug( "Accepting warning 62 82 - fewer bytes than Le returned (\(rep.data.count)b)" )
+            return rep
+        }
+
         if rep.sw1 != 0x90 || rep.sw2 != 0x00 {
             PassportLog.tagReader.error( "Error reading tag: sw1 - 0x\(binToHexRep(sw1)), sw2 - 0x\(binToHexRep(sw2))" )
             let tagError: NFCPassportReaderError

@@ -234,6 +234,34 @@ final class NFCPassportReaderTests: XCTestCase {
         XCTAssertEqual(unprotected.sw2, 0x00)
     }
 
+    /// A chip may answer with the warning 62 82 on the outer status *and* a complete SM response
+    /// (e.g. INTERNAL AUTHENTICATE with extended Le). The response must be verified and decrypted.
+    func testAESUnprotectDecryptsWarningResponse() throws {
+        let ksenc = [UInt8](repeating: 0x11, count: 16)
+        let ksmac = [UInt8](repeating: 0x22, count: 16)
+        let ssc = [UInt8](repeating: 0x00, count: 8)
+        let sm = SecureMessaging(encryptionAlgorithm: .AES, ksenc: ksenc, ksmac: ksmac, ssc: ssc)
+
+        let plaintext = [UInt8](repeating: 0x5A, count: 256)   // shape of an RSA-2048 signature
+        let rapdu = try buildAESSecureMessagingResponse(ksenc: ksenc, ksmac: ksmac, ssc: ssc, plaintext: plaintext, status: [0x62, 0x82])
+
+        let unprotected = try sm.unprotect(rapdu: rapdu)
+        XCTAssertEqual(unprotected.data, plaintext)
+        XCTAssertEqual(unprotected.sw1, 0x62)
+        XCTAssertEqual(unprotected.sw2, 0x82)
+    }
+
+    func testAESUnprotectStillReturnsPlainErrorWithoutSMData() throws {
+        let sm = SecureMessaging(encryptionAlgorithm: .AES, ksenc: [UInt8](repeating: 0x11, count: 16),
+                                 ksmac: [UInt8](repeating: 0x22, count: 16), ssc: [UInt8](repeating: 0x00, count: 8))
+        let rapdu = ResponseAPDU(data: [], sw1: 0x69, sw2: 0x82)
+
+        let unprotected = try sm.unprotect(rapdu: rapdu)
+        XCTAssertEqual(unprotected.data, [])
+        XCTAssertEqual(unprotected.sw1, 0x69)
+        XCTAssertEqual(unprotected.sw2, 0x82)
+    }
+
     func testAESUnprotectRejectsModifiedCiphertext() throws {
         let ksenc = [UInt8](repeating: 0x11, count: 16)
         let ksmac = [UInt8](repeating: 0x22, count: 16)
@@ -258,7 +286,7 @@ final class NFCPassportReaderTests: XCTestCase {
     /// Builds an AES SM response APDU whose MAC is computed the same way
     /// `SecureMessaging.unprotect` verifies it (SSC incremented once, then
     /// AES-CMAC truncated to 8 bytes over DO'87 || DO'99).
-    private func buildAESSecureMessagingResponse(ksenc: [UInt8], ksmac: [UInt8], ssc: [UInt8], plaintext: [UInt8]) throws -> ResponseAPDU {
+    private func buildAESSecureMessagingResponse(ksenc: [UInt8], ksmac: [UInt8], ssc: [UInt8], plaintext: [UInt8], status: [UInt8] = [0x90, 0x00]) throws -> ResponseAPDU {
         let sscAfterInc: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
         XCTAssertEqual(binToHex(ssc) + 1, binToHex(sscAfterInc))
 
@@ -267,15 +295,15 @@ final class NFCPassportReaderTests: XCTestCase {
         let enc = AESEncrypt(key: ksenc, message: pad(plaintext, blockSize: 16), iv: iv)
         let cipher = [0x01] + enc
         let do87 = try [0x87] + toAsn1Length(cipher.count) + cipher
-        let do99: [UInt8] = [0x99, 0x02, 0x90, 0x00]
+        let do99: [UInt8] = [0x99, 0x02] + status
 
         let K = pad(paddedSSC + do87 + do99, blockSize: 16)
         var cc = mac(algoName: .AES, key: ksmac, msg: K)
         XCTAssertGreaterThan(cc.count, 8, "AES CMAC must be longer than 8 bytes for this test to exercise the truncation path")
         cc = [UInt8](cc[0..<8])
 
-        let body = do87 + do99 + [0x8E, 0x08] + cc + [0x90, 0x00]
-        return ResponseAPDU(data: body, sw1: 0x90, sw2: 0x00)
+        let body = do87 + do99 + [0x8E, 0x08] + cc + status
+        return ResponseAPDU(data: body, sw1: status[0], sw2: status[1])
     }
     
     
