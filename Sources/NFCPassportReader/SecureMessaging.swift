@@ -145,8 +145,12 @@ public class SecureMessaging {
         self.ssc = self.incSSC()
         let paddedSSC = algoName == .DES ? self.ssc : [UInt8](repeating: 0, count: 8) + ssc
                 
-        // Check for a SM error
-        if(rapdu.sw1 != 0x90 || rapdu.sw2 != 0x00) {
+        // Check for a SM error.
+        // A warning (SW1 = 62, e.g. 62 82 "end of file reached before reading Le bytes") can still carry a complete
+        // secure-messaging response (DO'87'/DO'99'/DO'8E'). It has to be verified and decrypted like 90 00;
+        // the warning is then reported from DO'99'.
+        let isWarningWithSMData = rapdu.sw1 == 0x62 && !rapdu.data.isEmpty && [0x85, 0x87, 0x99].contains(rapdu.data[0])
+        if (rapdu.sw1 != 0x90 || rapdu.sw2 != 0x00) && !isWarningWithSMData {
             recordDebugValue("Response status: \(binToHexRep(rapdu.sw1)) \(binToHexRep(rapdu.sw2))")
             return rapdu
         }
