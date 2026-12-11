@@ -2,6 +2,7 @@ V3.0.2
    Added ability to configure a number of retries if the conncetion to the passport is lost.
       This should then reconnect, redo PACE/BAC (as the passport thinks it has a new session)
       But then resume from where it was
+   DG11: parse other names (tag A0) - thanks @andrii-serohin
       
 V3.0.1
    Added PACE with the Card Access Number (CAN) as the password (ICAO 9303-11 4.4, 9.7.3): readPassport(accessKey: .can(...)) and
