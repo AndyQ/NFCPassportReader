@@ -1,3 +1,8 @@
+V3.0.2
+   Added ability to configure a number of retries if the conncetion to the passport is lost.
+      This should then reconnect, redo PACE/BAC (as the passport thinks it has a new session)
+      But then resume from where it was
+      
 V3.0.1
    Added PACE with the Card Access Number (CAN) as the password (ICAO 9303-11 4.4, 9.7.3): readPassport(accessKey: .can(...)) and
       readPassport(tag:accessKey:...), with the new PassportAccessKey (.mrz / .can). With the CAN there is no BAC fallback, a failed CA or dropped session is recovered by re-running PACE, and a wrong CAN throws the new NFCPassportReaderError.InvalidCAN.
