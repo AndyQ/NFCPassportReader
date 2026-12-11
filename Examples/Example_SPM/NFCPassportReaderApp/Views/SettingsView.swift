@@ -38,6 +38,22 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section(header: Text("Connection recovery")) {
+                Stepper(value: $settings.connectionRecoveryAttempts, in: 0...50) {
+                    Text("Recovery attempts: \(settings.connectionRecoveryAttempts)")
+                }
+                Text("If the link to the chip drops mid-read, reconnect and carry on, up to this many times. 0 ends the read on the first drop.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                #if DEBUG
+                TextField("Simulate link loss at commands, e.g. 40, 120", text: $settings.simulateLinkLossAtCommands)
+                    .keyboardType(.numbersAndPunctuation)
+                    .autocorrectionDisabled()
+                Text("Testing only: these APDU numbers, counted across the whole read, fail as if the passport had moved away.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                #endif
+            }
             Section(header: Text("Diagnostics")) {
                 Picker("Minimum log level", selection: $settings.logLevel) {
                     ForEach(PassportLogLevel.allCases, id: \.rawValue) { level in

@@ -14,6 +14,8 @@ public enum NFCViewDisplayMessage {
     case readingDataGroupProgress(DataGroupId, Int)
     case error(NFCPassportReaderError)
     case activeAuthentication
+    /// The link to the chip dropped mid-read and the reader is waiting to reconnect (attempt number, from 1).
+    case reconnecting(Int)
     case successfulRead
 }
 
@@ -47,6 +49,8 @@ extension NFCViewDisplayMessage {
                 }
             case .activeAuthentication:
                 return "Authenticating....."
+            case .reconnecting:
+                return "Connection lost. Keep your iPhone still against the passport."
             case .successfulRead:
                 return "Passport read successfully"
         }

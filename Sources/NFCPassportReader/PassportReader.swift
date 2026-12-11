@@ -22,6 +22,8 @@ public protocol PassportReaderTrackingDelegate: AnyObject {
     func bacStarted()
     func bacSucceeded()
     func bacFailed()
+    /// The link to the chip dropped and the read carried on after reconnecting (`attempt` counts from 1).
+    func connectionRecovered(attempt: Int)
 }
 
 @available(iOS 15, *)
@@ -34,6 +36,7 @@ extension PassportReaderTrackingDelegate {
     func bacStarted() { /* default implementation */ }
     func bacSucceeded() { /* default implementation */ }
     func bacFailed() { /* default implementation */ }
+    public func connectionRecovered(attempt: Int) { /* default implementation */ }
 }
 
 @available(iOS 15, *)
@@ -91,7 +94,6 @@ public class PassportReader : NSObject {
     private var useExtendedMode = false
 
     private var bacHandler : BACHandler?
-    private var caHandler : ChipAuthenticationHandler?
     private var paceHandler : PACEHandler?
     private var accessKey : PassportAccessKey = .mrz("")
     private var aaChallenge: [UInt8]?
@@ -105,6 +107,27 @@ public class PassportReader : NSObject {
     // By default, Passive Authentication uses the new RFS5652 method to verify the SOD, but can be switched to use
     // the previous OpenSSL CMS verification if necessary
     public var passiveAuthenticationUsesOpenSSL : Bool = false
+
+    /// How many times a read reconnects and carries on when the link to the chip drops mid-read (the document
+    /// moved, or weak coupling between the phone and the chip). Each recovery restarts polling inside the same
+    /// NFC session, authenticates again (PACE or BAC, whichever worked first) and resumes from the data group and
+    /// offset it had reached. 0 ends the read on the first dropped link.
+    public var connectionRecoveryAttempts : Int = 3
+
+    /// How long a recovery waits for the document to be detected again.
+    public var reconnectTimeout : TimeInterval = 10
+
+    #if DEBUG
+    /// 1-based APDU numbers, counted across the whole read, that fail as if the chip had stopped answering.
+    /// Testing only: exercises connection recovery without having to move the document.
+    public var simulateLinkLossAtCommands : Set<Int> = []
+    #endif
+
+    /// Gets a newly connected tag after the link dropped: restarts polling in the NFC session, or the
+    /// `reconnect` closure given to readPassport(tag:...). Nil when the read can't reconnect.
+    private var tagReconnector : (() async throws -> NFCISO7816Tag)?
+    private var reconnectContinuation : CheckedContinuation<NFCISO7816Tag, Error>?
+    private let reconnectLock = NSLock()
 
     public init( masterListURL: URL? = nil ) {
         super.init()
@@ -138,6 +161,10 @@ public class PassportReader : NSObject {
     /// - Parameter customDisplayMessage: Return a replacement message, or `nil` to use the default description.
     public func readPassport( accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
         prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: customDisplayMessage)
+        tagReconnector = { [weak self] in
+            guard let self else { throw NFCPassportReaderError.ConnectionError }
+            return try await self.reconnectNFCTag()
+        }
 
         guard NFCNDEFReaderSession.readingAvailable else {
             throw NFCPassportReaderError.NFCNotSupported
@@ -165,13 +192,12 @@ public class PassportReader : NSObject {
 
     /// Reads a passport from an already connected ISO 7816 tag, without starting an NFC reader session.
     /// Intended for testing against chip simulators; see readPassport(accessKey:...) for how the access key is used.
-    public func readPassport( tag : NFCISO7816Tag, accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false) async throws -> NFCPassportModel {
+    /// - Parameter reconnect: Returns a newly connected tag after the link drops (for a simulator, a new
+    ///   connection to the same chip), so connection recovery can be exercised. Nil: a dropped link ends the read.
+    public func readPassport( tag : NFCISO7816Tag, accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, reconnect : (() async throws -> NFCISO7816Tag)? = nil) async throws -> NFCPassportModel {
         prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: nil)
-        let tagReader = TagReader(tag: tag)
-        tagReader.tracer = tracer
-        if let newAmount = dataAmountToReadOverride {
-            tagReader.overrideDataAmountToRead(newAmount: newAmount)
-        }
+        tagReconnector = reconnect
+        let tagReader = makeTagReader(tag: tag)
         tracer.emit(.info, "Tag connected (no NFC session)", detail: "Initially selected AID \(tag.initialSelectedAID)")
         do {
             return try await PassportLogger.withCurrent(logger) {
@@ -198,9 +224,9 @@ public class PassportReader : NSObject {
         self.skipSecureElements = skipSecureElements
         self.currentlyReadingDataGroup = nil
         self.bacHandler = nil
-        self.caHandler = nil
         self.paceHandler = nil
-        
+        self.tagReconnector = nil
+
         // If no tags specified, read all
         if self.dataGroupsToRead.count == 0 {
             // Start off with .COM, will always read (and .SOD but we'll add that after), and then add the others from the COM
@@ -215,6 +241,18 @@ public class PassportReader : NSObject {
         tracer.emit(.info, "Session \(tracer.session): reading passport",
                     detail: "skipPACE=\(skipPACE) skipCA=\(skipCA) extendedMode=\(useExtendedMode) dataGroups=\(tags.isEmpty ? "all" : tags.map { $0.getName() }.joined(separator: ","))")
 
+    }
+
+    private func makeTagReader( tag : NFCISO7816Tag ) -> TagReader {
+        let tagReader = TagReader(tag: tag)
+        tagReader.tracer = tracer
+        if let newAmount = dataAmountToReadOverride {
+            tagReader.overrideDataAmountToRead(newAmount: newAmount)
+        }
+        #if DEBUG
+        tagReader.simulateLinkLossAtCommands = simulateLinkLossAtCommands
+        #endif
+        return tagReader
     }
 }
 
@@ -236,6 +274,9 @@ extension PassportReader : NFCTagReaderSessionDelegate {
             PassportLog.passportReader.debug( "tagReaderSession:didInvalidateWithError - \(error.localizedDescription)" )
             self.readerSession?.invalidate()
             self.readerSession = nil
+
+            // A recovery waiting for the document can't succeed now: let the read fail.
+            self.resumeReconnect(.failure(error))
 
             if let readerError = error as? NFCReaderError, readerError.code == NFCReaderError.readerSessionInvalidationErrorUserCanceled
                 && self.shouldNotReportNextReaderSessionInvalidationErrorUserCanceled {
@@ -273,6 +314,10 @@ extension PassportReader : NFCTagReaderSessionDelegate {
 
     private func handleDetectedTags(_ session: NFCTagReaderSession, tags: [NFCTag]) {
         PassportLog.passportReader.debug("NFC tags detected", content: "Count: \(tags.count)")
+        if isAwaitingReconnect {
+            handleReconnectedTags(session, tags: tags)
+            return
+        }
         if tags.count > 1 {
             PassportLog.passportReader.debug("Multiple NFC tags detected", content: "Count: \(tags.count)")
 
@@ -302,13 +347,8 @@ extension PassportReader : NFCTagReaderSessionDelegate {
                     PassportLog.passportReader.debug( "tagReaderSession:connected to tag - starting authentication" )
                     self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.authenticatingWithPassport(0) )
 
-                    let tagReader = TagReader(tag:passportTag)
-                    tagReader.tracer = self.tracer
+                    let tagReader = self.makeTagReader(tag: passportTag)
                     self.tracer.emit(.info, "Tag connected", detail: "Initially selected AID \(passportTag.initialSelectedAID)")
-
-                    if let newAmount = self.dataAmountToReadOverride {
-                        tagReader.overrideDataAmountToRead(newAmount: newAmount)
-                    }
 
                     tagReader.progress = { (progress) in
                         if let dgId = self.currentlyReadingDataGroup {
@@ -352,9 +392,74 @@ extension PassportReader : NFCTagReaderSessionDelegate {
     }
 }
 
+// MARK: - Connection recovery
+
 @available(iOS 15, *)
 extension PassportReader {
-    
+
+    var isAwaitingReconnect : Bool {
+        reconnectLock.lock()
+        defer { reconnectLock.unlock() }
+        return reconnectContinuation != nil
+    }
+
+    /// Completes a pending reconnect; later calls do nothing.
+    func resumeReconnect(_ result: Result<NFCISO7816Tag, Error>) {
+        reconnectLock.lock()
+        let continuation = reconnectContinuation
+        reconnectContinuation = nil
+        reconnectLock.unlock()
+        continuation?.resume(with: result)
+    }
+
+    /// NFC path: restarts polling in the still-open session (CoreNFC doesn't end it when the link drops) and
+    /// waits for the document to be detected and connected again.
+    func reconnectNFCTag() async throws -> NFCISO7816Tag {
+        guard let session = readerSession, session.isReady else {
+            throw NFCPassportReaderError.ConnectionError
+        }
+        var timeout: Task<Void, Error>?
+        defer { timeout?.cancel() }
+        return try await withCheckedThrowingContinuation { continuation in
+            reconnectLock.lock()
+            reconnectContinuation = continuation
+            reconnectLock.unlock()
+
+            let seconds = reconnectTimeout
+            timeout = Task { [weak self] in
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                self?.resumeReconnect(.failure(NFCPassportReaderError.TimeOutError))
+            }
+            session.restartPolling()
+        }
+    }
+
+    /// A tag found while recovering: connect and hand it to the waiting read. Anything other than a single
+    /// ISO 7816 tag, or a failed connect, just polls again until the reconnect times out.
+    func handleReconnectedTags(_ session: NFCTagReaderSession, tags: [NFCTag]) {
+        guard tags.count == 1, case let .iso7816(passportTag) = tags[0] else {
+            PassportLog.passportReader.debug("Reconnect: ignoring \(tags.count) tag(s) that aren't a single ISO 7816 tag, polling again")
+            session.restartPolling()
+            return
+        }
+        let tag = tags[0]
+        Task {
+            do {
+                try await session.connect(to: tag)
+                self.resumeReconnect(.success(passportTag))
+            } catch {
+                PassportLog.passportReader.debug("Reconnect: connect failed (\(error.localizedDescription)), polling again")
+                if self.isAwaitingReconnect {
+                    session.restartPolling()
+                }
+            }
+        }
+    }
+}
+
+@available(iOS 15, *)
+extension PassportReader {
+
     func startReading(tagReader : TagReader) async throws -> NFCPassportModel {
         trackingDelegate?.nfcTagDetected()
 
@@ -362,6 +467,46 @@ extension PassportReader {
             throw NFCPassportReaderError.InvalidDataPassed("The CAN can only be used with PACE, but skipPACE is set")
         }
 
+        // A dropped link (error 102 etc.) doesn't end the read while recovery attempts remain: reconnect,
+        // authenticate again and carry on. Data groups already read, Chip Authentication and the part of the
+        // file read so far are kept, so only the remainder is read on the new connection.
+        var recoveries = 0
+        var authenticated = false
+        while true {
+            do {
+                if authenticated {
+                    try await reauthenticate(tagReader: tagReader)
+                } else {
+                    try await authenticate(tagReader: tagReader)
+                    authenticated = true
+                }
+                try await readDataGroups(tagReader: tagReader)
+                try await doActiveAuthenticationIfNeccessary(tagReader : tagReader)
+                break
+            } catch where isNFCLinkLoss(error) {
+                recoveries += 1
+                try await recoverConnection(tagReader: tagReader, attempt: recoveries, cause: error)
+            }
+        }
+
+        self.updateReaderSessionMessage(alertMessage: NFCViewDisplayMessage.successfulRead)
+        self.shouldNotReportNextReaderSessionInvalidationErrorUserCanceled = true
+        self.readerSession?.invalidate()
+
+        // If we have a masterlist url set then use that and verify the passport now
+        self.passport.verifyPassport(masterListURL: self.masterListURL, useCMSVerification: self.passiveAuthenticationUsesOpenSSL)
+        tracer.emit(.info, "Read complete",
+                    detail: "password=\(accessKey.passwordName) PACE=\(passport.PACEStatus) BAC=\(passport.BACStatus) CA=\(passport.chipAuthenticationStatus) " +
+                        "SOD signature=\(passport.documentSigningCertificateVerified) DSC chain=\(passport.passportCorrectlySigned) " +
+                        "DG hashes=\(passport.passportDataNotTampered)")
+
+        return self.passport
+    }
+    
+    
+    /// First authentication: PACE when the chip supports it (reading EF.CardAccess), otherwise BAC.
+    /// A dropped link is passed straight up rather than treated as a PACE or BAC failure.
+    func authenticate(tagReader : TagReader) async throws {
         if !skipPACE {
             do {
                 trackingDelegate?.paceStarted()
@@ -370,7 +515,7 @@ extension PassportReader {
                 let data: [UInt8]
                 do {
                     data = try await tagReader.readCardAccess()
-                } catch where accessKey.mrzKey == nil {
+                } catch where accessKey.mrzKey == nil && !isNFCLinkLoss(error) {
                     // No EF.CardAccess means no PACE, and BAC needs the MRZ.
                     throw NFCPassportReaderError.InvalidDataPassed("The CAN can only be used with PACE, and this document doesn't support PACE (no EF.CardAccess)")
                 }
@@ -381,7 +526,7 @@ extension PassportReader {
                 trackingDelegate?.readCardAccess(cardAccess: cardAccess)
 
                 PassportLog.passportReader.info( "Starting Password Authenticated Connection Establishment (PACE)" )
-                 
+
                 let paceHandler = try PACEHandler( cardAccess: cardAccess, tagReader: tagReader )
                 self.paceHandler = paceHandler
                 try await paceHandler.doPACE(accessKey: accessKey )
@@ -390,6 +535,8 @@ extension PassportReader {
                 PassportLog.passportReader.debug( "PACE Succeeded" )
 
                 trackingDelegate?.paceSucceeded()
+            } catch where isNFCLinkLoss(error) {
+                throw error
             } catch {
                 trackingDelegate?.paceFailed()
 
@@ -408,10 +555,10 @@ extension PassportReader {
                     throw error
                 }
             }
-            
+
             _ = try await tagReader.selectPassportApplication()
         }
-        
+
         // If either PACE isn't supported, we failed whilst doing PACE or we didn't even attempt it, then fall back to BAC
         if passport.PACEStatus != .success {
             do {
@@ -419,31 +566,65 @@ extension PassportReader {
                 try await doBACAuthentication(tagReader : tagReader)
                 trackingDelegate?.bacSucceeded()
             } catch {
-                trackingDelegate?.bacFailed()
+                if !isNFCLinkLoss(error) {
+                    trackingDelegate?.bacFailed()
+                }
                 throw error
             }
         }
-        
-        // Now to read the datagroups
-        try await readDataGroups(tagReader: tagReader)
-
-        try await doActiveAuthenticationIfNeccessary(tagReader : tagReader)
-
-        self.updateReaderSessionMessage(alertMessage: NFCViewDisplayMessage.successfulRead)
-        self.shouldNotReportNextReaderSessionInvalidationErrorUserCanceled = true
-        self.readerSession?.invalidate()
-
-        // If we have a masterlist url set then use that and verify the passport now
-        self.passport.verifyPassport(masterListURL: self.masterListURL, useCMSVerification: self.passiveAuthenticationUsesOpenSSL)
-        tracer.emit(.info, "Read complete",
-                    detail: "password=\(accessKey.passwordName) PACE=\(passport.PACEStatus) BAC=\(passport.BACStatus) CA=\(passport.chipAuthenticationStatus) " +
-                        "SOD signature=\(passport.documentSigningCertificateVerified) DSC chain=\(passport.passportCorrectlySigned) " +
-                        "DG hashes=\(passport.passportDataNotTampered)")
-
-        return self.passport
     }
-    
-    
+
+    /// Authenticates again on a new connection after the link dropped, with the method that worked the
+    /// first time. EF.CardAccess was already read, so PACE starts straight away.
+    func reauthenticate(tagReader : TagReader) async throws {
+        if passport.PACEStatus == .success, let paceHandler {
+            tracer.emit(.info, "Reconnected: redoing PACE")
+            _ = try await tagReader.selectMasterFile()
+            try await paceHandler.doPACE(accessKey: accessKey)
+            _ = try await tagReader.selectPassportApplication()
+        } else {
+            tracer.emit(.info, "Reconnected: redoing BAC")
+            _ = try await tagReader.selectPassportApplication()
+            try await doBACAuthentication(tagReader : tagReader)
+        }
+    }
+
+    /// Gets a new connection to the chip after the link dropped, or rethrows `cause` when the read can't
+    /// recover (recovery off, attempts used up, no way to reconnect, or the document didn't come back in time).
+    func recoverConnection(tagReader : TagReader, attempt : Int, cause : Error) async throws {
+        let reason = cause.localizedDescription
+        guard attempt <= connectionRecoveryAttempts, let tagReconnector else {
+            let why: String
+            if connectionRecoveryAttempts == 0 {
+                why = "connection recovery is off"
+            } else if tagReconnector == nil {
+                why = "this read can't reconnect"
+            } else {
+                why = "all \(connectionRecoveryAttempts) recovery attempts used"
+            }
+            tracer.emit(.error, "Link to the chip lost: \(reason)", detail: why)
+            throw cause
+        }
+
+        PassportLog.passportReader.error( "Link to the chip lost (\(reason)) - reconnecting, attempt \(attempt) of \(connectionRecoveryAttempts)" )
+        tracer.emit(.error, "Link to the chip lost: \(reason). Reconnecting (attempt \(attempt) of \(connectionRecoveryAttempts))",
+                    detail: "Stopped in \(currentlyReadingDataGroup?.getName() ?? "authentication") after \(tagReader.commandCount) commands")
+        updateReaderSessionMessage(alertMessage: NFCViewDisplayMessage.reconnecting(attempt))
+
+        let newTag: NFCISO7816Tag
+        do {
+            newTag = try await tagReconnector()
+        } catch {
+            tracer.emit(.error, "Reconnect failed: \(error.localizedDescription)")
+            throw cause
+        }
+
+        tagReader.reconnected(to: newTag)
+        tracer.emit(.info, "Reconnected (attempt \(attempt))", detail: "Initially selected AID \(newTag.initialSelectedAID)")
+        updateReaderSessionMessage(alertMessage: NFCViewDisplayMessage.authenticatingWithPassport(0))
+        trackingDelegate?.connectionRecovered(attempt: attempt)
+    }
+
     func doActiveAuthenticationIfNeccessary( tagReader : TagReader) async throws {
         guard self.passport.activeAuthenticationSupported else {
             return
@@ -495,50 +676,39 @@ extension PassportReader {
         _ = try await tagReader.selectPassportApplication()
     }
 
+    /// Reads COM, does Chip Authentication (via DG14) and reads the remaining data groups. Called again after
+    /// a reconnect: anything already read, and Chip Authentication once attempted, is not repeated.
     func readDataGroups( tagReader: TagReader ) async throws {
-        
+
         // Read COM
         var DGsToRead = [DataGroupId]()
 
-        self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.readingDataGroupProgress(.COM, 0) )
-        
-        if let com = try await readDataGroup(tagReader:tagReader, dgId:.COM) as? COM {
-            self.passport.addDataGroup( .COM, dataGroup:com )
+        if let com = passport.dataGroupsRead[.COM] as? COM {
             self.addDatagroupsToRead(com: com, to: &DGsToRead)
+        } else {
+            self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.readingDataGroupProgress(.COM, 0) )
+
+            if let com = try await readDataGroup(tagReader:tagReader, dgId:.COM) as? COM {
+                self.passport.addDataGroup( .COM, dataGroup:com )
+                self.addDatagroupsToRead(com: com, to: &DGsToRead)
+            }
         }
-        
+
         if DGsToRead.contains( .DG14 ) {
-            
+
             if !skipCA {
                 // If we have been explicitly asked to read DG14 and we will be remove it from the list as we are reading it now.
                 DGsToRead.removeAll { $0 == .DG14 }
 
-                // Do Chip Authentication
-                if let dg14 = try await readDataGroup(tagReader:tagReader, dgId:.DG14) as? DataGroup14 {
-                    self.passport.addDataGroup( .DG14, dataGroup:dg14 )
-                    let caHandler = ChipAuthenticationHandler(dg14: dg14, tagReader: tagReader)
-                     
-                    if caHandler.isChipAuthenticationSupported {
-                        do {
-                            // Do Chip authentication and then continue reading datagroups
-                            tracer.emit(.info, "Chip Authentication started")
-                            try await caHandler.doChipAuthentication()
-
-                            // CA only authenticates the chip implicitly, by the new session keys working
-                            // (ICAO 9303-11, 6.2). The chip can accept MSE:Set KAT / GENERAL AUTHENTICATE and
-                            // still derive different keys, so prove them with one command before reporting success.
-                            tracer.emit(.info, "Chip Authentication: verifying the new session keys")
-                            _ = try await tagReader.selectFile(tag: [0x01, 0x1E])
-                            self.passport.chipAuthenticationStatus = .success
-                            tracer.emit(.info, "Chip Authentication succeeded")
-                        } catch {
-                            PassportLog.passportReader.info( "Chip Authentication failed - re-establishing secure messaging")
-                            tracer.emit(.error, "Chip Authentication failed, redoing \(accessKey.mrzKey == nil ? "PACE" : "BAC"): \(error.localizedDescription)")
-                            self.passport.chipAuthenticationStatus = .failed
-                            
-                            // Failed Chip Auth, need to re-establish secure messaging
-                            try await reestablishSecureMessaging(tagReader: tagReader)
-                        }
+                // Do Chip Authentication (once: after a reconnect, secure messaging is re-established with PACE/BAC)
+                if passport.chipAuthenticationStatus == .notDone {
+                    var dg14 = passport.dataGroupsRead[.DG14] as? DataGroup14
+                    if dg14 == nil, let read = try await readDataGroup(tagReader:tagReader, dgId:.DG14) as? DataGroup14 {
+                        self.passport.addDataGroup( .DG14, dataGroup:read )
+                        dg14 = read
+                    }
+                    if let dg14 {
+                        try await doChipAuthentication(dg14: dg14, tagReader: tagReader)
                     }
                 }
             }
@@ -552,14 +722,43 @@ extension PassportReader {
         if self.readAllDatagroups != true {
             DGsToRead = DGsToRead.filter { dataGroupsToRead.contains($0) }
         }
-        for dgId in DGsToRead {
+        for dgId in DGsToRead where passport.dataGroupsRead[dgId] == nil {
             self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.readingDataGroupProgress(dgId, 0) )
             if let dg = try await readDataGroup(tagReader:tagReader, dgId:dgId) {
                 self.passport.addDataGroup( dgId, dataGroup:dg )
             }
         }
     }
-    
+
+    private func doChipAuthentication( dg14 : DataGroup14, tagReader : TagReader ) async throws {
+        let caHandler = ChipAuthenticationHandler(dg14: dg14, tagReader: tagReader)
+        guard caHandler.isChipAuthenticationSupported else { return }
+
+        do {
+            // Do Chip authentication and then continue reading datagroups
+            tracer.emit(.info, "Chip Authentication started")
+            try await caHandler.doChipAuthentication()
+
+            // CA only authenticates the chip implicitly, by the new session keys working
+            // (ICAO 9303-11, 6.2). The chip can accept MSE:Set KAT / GENERAL AUTHENTICATE and
+            // still derive different keys, so prove them with one command before reporting success.
+            tracer.emit(.info, "Chip Authentication: verifying the new session keys")
+            _ = try await tagReader.selectFile(tag: [0x01, 0x1E])
+            self.passport.chipAuthenticationStatus = .success
+            tracer.emit(.info, "Chip Authentication succeeded")
+        } catch where isNFCLinkLoss(error) {
+            // The link dropped, CA didn't fail: it's tried again after reconnecting.
+            throw error
+        } catch {
+            PassportLog.passportReader.info( "Chip Authentication failed - re-establishing secure messaging")
+            tracer.emit(.error, "Chip Authentication failed, redoing \(accessKey.mrzKey == nil ? "PACE" : "BAC"): \(error.localizedDescription)")
+            self.passport.chipAuthenticationStatus = .failed
+
+            // Failed Chip Auth, need to re-establish secure messaging
+            try await reestablishSecureMessaging(tagReader: tagReader)
+        }
+    }
+
     func readDataGroup( tagReader : TagReader, dgId : DataGroupId ) async throws -> DataGroup?  {
 
         self.currentlyReadingDataGroup = dgId
@@ -585,14 +784,9 @@ extension PassportReader {
                 PassportLog.passportReader.error( "ERROR - \(errMsg)" )
                 var redoBAC = false
                 if errMsg == "Session invalidated" || errMsg == "Class not supported" || errMsg == "Tag connection lost" || errMsg == "Tag response error / no response" {
-                    // Check if we have done Chip Authentication, if so, set it to nil and try to redo BAC
-                    if self.caHandler != nil {
-                        self.caHandler = nil
-                        redoBAC = true
-                    } else {
-                        // Can't go any more!
-                        throw error
-                    }
+                    // Can't recover on this connection. A dropped link reaches startReading as CoreNFC's own
+                    // NFCReaderError (not caught here) and is recovered there by reconnecting.
+                    throw error
                 } else if errMsg == "Security status not satisfied" || errMsg == "File not found" {
                     // Can't read this element as we aren't allowed - remove it and return out so we re-do BAC
                     self.dataGroupsToRead.removeFirst()

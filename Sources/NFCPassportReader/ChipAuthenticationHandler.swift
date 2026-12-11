@@ -61,6 +61,9 @@ class ChipAuthenticationHandler {
                 if success {
                     break
                 }
+            } catch where isNFCLinkLoss(error) {
+                // The link dropped: no other key will work either, let the reader reconnect
+                throw error
             } catch {
                 // try next key
             }

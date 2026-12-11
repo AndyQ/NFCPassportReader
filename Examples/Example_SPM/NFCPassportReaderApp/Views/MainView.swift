@@ -269,6 +269,12 @@ extension MainView {
         
         // Set whether to use the new Passive Authentication verification method (default true) or the old OpenSSL CMS verifiction
         passportReader.passiveAuthenticationUsesOpenSSL = !settings.useNewVerificationMethod
+
+        // Reconnect and carry on if the link to the chip drops mid-read (and, in DEBUG, any simulated drops)
+        passportReader.connectionRecoveryAttempts = settings.connectionRecoveryAttempts
+        #if DEBUG
+        passportReader.simulateLinkLossAtCommands = settings.simulatedLinkLossCommands
+        #endif
         
         // If we want to read only specific data groups we can using:
 //        let dataGroups : [DataGroupId] = [.COM, .SOD, .DG1, .DG2, .DG7, .DG11, .DG12, .DG14, .DG15]
@@ -311,7 +317,7 @@ extension MainView {
                 }
             } catch {
                 self.alertTitle = "Oops"
-                self.alertTitle = error.localizedDescription
+                self.alertMessage = error.readFailureDescription
                 self.showingAlert = true
 
             }
