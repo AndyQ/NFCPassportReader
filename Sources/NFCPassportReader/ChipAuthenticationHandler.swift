@@ -136,12 +136,33 @@ class ChipAuthenticationHandler {
         try restartSecureMessaging( oid : oid, sharedSecret : sharedSecret, maxTranceiveLength : 1, shouldCheckMAC : true)
     }
     
+    /// Runs Chip Authentication with a backend's ephemeral key. Only the backend can derive the new session keys, so
+    /// its commands are sent as they are and the responses are returned as received (data followed by SW1 SW2).
+    func doChipAuthentication( with challenge : ChipAuthChallenge ) async throws -> [[UInt8]] {
+        guard let tagReader else {
+            throw NFCPassportReaderError.ChipAuthenticationFailed
+        }
+
+        try await sendPublicKey(oid: challenge.protocolOid, keyId: challenge.keyId, keyData: challenge.ephemeralPublicKey)
+        tagReader.secureMessaging = nil
+
+        var responses = [[UInt8]]()
+        for command in challenge.proofCommands {
+            responses.append( try await tagReader.sendRaw(apdu: command) )
+        }
+        return responses
+    }
+
     private func sendPublicKey(oid : String, keyId : Int?, pcdPublicKey : OpaquePointer) async throws {
-        let cipherAlg = try ChipAuthenticationInfo.toCipherAlgorithm(oid: oid)
         guard let keyData = OpenSSLUtils.getPublicKeyData(from: pcdPublicKey) else {
             throw NFCPassportReaderError.InvalidDataPassed("Unable to get public key data from public key" )
         }
-        
+        try await sendPublicKey(oid: oid, keyId: keyId, keyData: keyData)
+    }
+
+    private func sendPublicKey(oid : String, keyId : Int?, keyData : [UInt8]) async throws {
+        let cipherAlg = try ChipAuthenticationInfo.toCipherAlgorithm(oid: oid)
+
         if cipherAlg.hasPrefix("DESede") {
         
             var idData : [UInt8] = []
