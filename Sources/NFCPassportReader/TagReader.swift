@@ -327,32 +327,7 @@ public class TagReader {
         tracer?.emit(.command, describe(cmd), wire: encode(toSend), plain: secureMessaging != nil ? encode(cmd) : nil,
                      component: .tagReader, sensitive: true)
 
-        commandCount += 1
-        var (data, sw1, sw2): (Data, UInt8, UInt8)
-        do {
-            #if DEBUG
-            if simulateLinkLossAtCommands.contains(commandCount) {
-                tracer?.emit(.error, "Simulating link loss at command \(commandCount)")
-                throw NFCReaderError(.readerTransceiveErrorTagResponseError)
-            }
-            #endif
-            (data, sw1, sw2) = try await tag.sendCommand(apdu: toSend)
-        } catch {
-            tracer?.emit(.error, "Transmit failed: \(error.localizedDescription)")
-            throw error
-        }
-        PassportLog.tagReader.debug( "TagReader - Received response, size \(data.count)b" )
-
-        // Some commands may have bigger response than expected. Read the whole response using INS 0xC0 (GET RESPONSE).
-        while (sw1 == 0x61) {
-            let getResponseCmd = NFCISO7816APDU(instructionClass: 0x0, instructionCode: 0xC0, p1Parameter: 0x0, p2Parameter: 0x0, data: Data(), expectedResponseLength: Int(sw2))
-            let nextSegment: Data
-            // Overwrite sw1 and sw2.
-            tracer?.emit(.command, "GET RESPONSE Le=\(sw2)", wire: encode(getResponseCmd), component: .tagReader)
-            (nextSegment, sw1, sw2) = try await tag.sendCommand(apdu: getResponseCmd)
-            PassportLog.tagReader.debug("Read remaining data. Accumulated: \(data.count + nextSegment.count)b. Last batch \(nextSegment.count)b. Still remaining: \(sw2)b")
-            data += nextSegment
-        }
+        let (data, sw1, sw2) = try await transmit( toSend )
 
         var rep = ResponseAPDU(data: [UInt8](data), sw1: sw1, sw2: sw2)
         let wireResponse = [UInt8](data) + [sw1, sw2]
@@ -400,6 +375,53 @@ public class TagReader {
         }
 
         return rep
+    }
+
+    /// Sends a command as it is and returns the whole response, without applying secure messaging.
+    private func transmit( _ cmd : NFCISO7816APDU ) async throws -> (Data, UInt8, UInt8) {
+        commandCount += 1
+        var (data, sw1, sw2): (Data, UInt8, UInt8)
+        do {
+            #if DEBUG
+            if simulateLinkLossAtCommands.contains(commandCount) {
+                tracer?.emit(.error, "Simulating link loss at command \(commandCount)")
+                throw NFCReaderError(.readerTransceiveErrorTagResponseError)
+            }
+            #endif
+            (data, sw1, sw2) = try await tag.sendCommand(apdu: cmd)
+        } catch {
+            tracer?.emit(.error, "Transmit failed: \(error.localizedDescription)")
+            throw error
+        }
+        PassportLog.tagReader.debug( "TagReader - Received response, size \(data.count)b" )
+
+        // Some commands may have bigger response than expected. Read the whole response using INS 0xC0 (GET RESPONSE).
+        while (sw1 == 0x61) {
+            let getResponseCmd = NFCISO7816APDU(instructionClass: 0x0, instructionCode: 0xC0, p1Parameter: 0x0, p2Parameter: 0x0, data: Data(), expectedResponseLength: Int(sw2))
+            let nextSegment: Data
+            // Overwrite sw1 and sw2.
+            tracer?.emit(.command, "GET RESPONSE Le=\(sw2)", wire: encode(getResponseCmd), component: .tagReader)
+            (nextSegment, sw1, sw2) = try await tag.sendCommand(apdu: getResponseCmd)
+            PassportLog.tagReader.debug("Read remaining data. Accumulated: \(data.count + nextSegment.count)b. Last batch \(nextSegment.count)b. Still remaining: \(sw2)b")
+            data += nextSegment
+        }
+
+        return (data, sw1, sw2)
+    }
+
+    /// Sends a command that is already protected with session keys this reader doesn't have. The response is returned
+    /// as received, data followed by SW1 SW2, whatever the status word is.
+    func sendRaw( apdu : [UInt8] ) async throws -> [UInt8] {
+        guard let cmd = NFCISO7816APDU(data: Data(apdu)) else {
+            throw NFCPassportReaderError.InvalidDataPassed( "Not a valid command APDU" )
+        }
+        tracer?.emit(.command, "\(describe(cmd)) (protected by the backend)", wire: encode(cmd), component: .tagReader, sensitive: true)
+
+        let (data, sw1, sw2) = try await transmit( cmd )
+        let response = [UInt8](data) + [sw1, sw2]
+        tracer?.emit(.response, ReaderTracer.describe(sw1: sw1, sw2: sw2) + (data.isEmpty ? "" : " \(data.count) bytes"),
+                     wire: response, component: .tagReader, sensitive: true)
+        return response
     }
 
     private func decodeError( sw1: UInt8, sw2:UInt8 ) -> String {

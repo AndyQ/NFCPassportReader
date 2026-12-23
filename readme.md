@@ -15,6 +15,7 @@ Supported features:
 * Passive Authentication
 * Active Authentication
 * Chip Authentication (ECDH DES and AES keys tested, DH DES AES keys implemented ad should work but currently not tested)
+* Chip Authentication verified by a backend, with the backend's own ephemeral key
 * PACE - ECDH Generic Mapping (GM) and Integrated Mapping (IM) with the MRZ password
 * Ability to dump passport stream and read it back in
 * Uses Async/Await
@@ -103,6 +104,33 @@ Extended mode reads (not supported by all passports) can be enabled by passing i
 This will increase the number of bytes that can be read in a call and may be required for some passports that use long AA keys (some Australian passports for example).
 
 A custom Active Authentiion challenge can be provided to the PassportReader to ensure that the challenge/response was specifically executed in the session and not replayed. The app could then send the activeAuthenticationSignature to a backend, along with the rest of the chip data to perform validation.
+
+### Verifying Chip Authentication on a backend
+
+The built-in Chip Authentication runs entirely on the device, so a backend only has the app's word for the result. With a `chipAuthChallengeProvider` the backend makes the ephemeral key pair and keeps the session keys, and checks the chip's answers itself:
+
+```
+let passport = try await passportReader.readPassport(accessKey: .mrz(mrzKey),
+    chipAuthChallengeProvider: { passport in
+        guard let dg14 = passport.getDataGroup(.DG14), let sod = passport.getDataGroup(.SOD) else {
+            throw BackendError.missingData
+        }
+        let reply = try await backend.chipAuthChallenge(dg14: dg14.data, sod: sod.data)
+        return ChipAuthChallenge(protocolOid: reply.protocolOid, keyId: reply.keyId,
+                                 ephemeralPublicKey: reply.ephemeralPublicKey, proofCommands: reply.proofCommands)
+    })
+
+try await backend.verifyChip(responses: passport.chipAuthenticationProofResponses)
+```
+
+1. The built-in Chip Authentication is skipped, and DG14 and the SOD are always read.
+2. After the other data groups (and Active Authentication) the provider is called. The backend checks that the SOD is signed by a trusted country and that it covers DG14, makes an ephemeral key pair for the DG14 public key and derives the session keys.
+3. The ephemeral public key is sent to the chip, then `proofCommands` are sent unchanged. They have to be protected with the new session keys already, with the send sequence counter starting at 0 and going up by one for every command and every response.
+4. The backend checks the MAC of each response. A valid MAC proves that the chip holds the private key of DG14.
+
+Reading DG1 with the proof commands (SELECT, then READ BINARY) and comparing it with the DG1 of Passive Authentication also ties the answer to this document, and not just to the key.
+
+`chipAuthenticationProofResponses` is empty when the chip has no Chip Authentication key: the backend has to treat that as "not proven". If the chip refuses the key the read fails with `ChipAuthenticationFailed`. If the link drops, the read reconnects and asks the provider for a new challenge.
 
 
 ## Logging

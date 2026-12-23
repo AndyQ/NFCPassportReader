@@ -119,6 +119,11 @@ public class NFCPassportModel {
     public internal(set) var PACEStatus : PassportAuthenticationStatus = .notDone
     public internal(set) var chipAuthenticationStatus : PassportAuthenticationStatus = .notDone
 
+    /// The chip's answers to `ChipAuthChallenge.proofCommands`, in the same order: response data followed by SW1 SW2.
+    /// Empty when no `chipAuthChallengeProvider` was given or DG14 has no Chip Authentication key. Only the backend
+    /// can verify these, so `chipAuthenticationStatus` stays `.notDone`.
+    public internal(set) var chipAuthenticationProofResponses : [[UInt8]] = []
+
     public private(set) var passportCorrectlySigned : Bool = false
     public private(set) var documentSigningCertificateVerified : Bool = false
     public private(set) var passportDataNotTampered : Bool = false

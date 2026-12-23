@@ -97,6 +97,7 @@ public class PassportReader : NSObject {
     private var paceHandler : PACEHandler?
     private var accessKey : PassportAccessKey = .mrz("")
     private var aaChallenge: [UInt8]?
+    private var chipAuthChallengeProvider: ChipAuthChallengeProvider?
     private var dataAmountToReadOverride : Int? = nil
     
     private var scanCompletedHandler: ((NFCPassportModel?, NFCPassportReaderError?)->())!
@@ -148,7 +149,7 @@ public class PassportReader : NSObject {
     }
     
     /// - Parameter customDisplayMessage: Return a replacement message, or `nil` to use the default description.
-    @available(*, deprecated, renamed: "readPassport(accessKey:tags:aaChallenge:skipSecureElements:skipCA:skipPACE:useExtendedMode:customDisplayMessage:)")
+    @available(*, deprecated, renamed: "readPassport(accessKey:tags:aaChallenge:chipAuthChallengeProvider:skipSecureElements:skipCA:skipPACE:useExtendedMode:customDisplayMessage:)")
     public func readPassport( mrzKey : String, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
         try await readPassport(accessKey: .mrz(mrzKey), tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: customDisplayMessage)
     }
@@ -158,9 +159,13 @@ public class PassportReader : NSObject {
     /// With `.mrz`, PACE is tried first (when the chip supports it) and BAC is the fallback. With `.can`, only PACE
     /// can be used: a chip without PACE, `skipPACE`, a wrong CAN (`InvalidCAN`) or a chip that doesn't accept the
     /// CAN all end the read, as there is no MRZ for BAC.
-    /// - Parameter customDisplayMessage: Return a replacement message, or `nil` to use the default description.
-    public func readPassport( accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
-        prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: customDisplayMessage)
+    /// - Parameters:
+    ///   - chipAuthChallengeProvider: Lets a backend verify Chip Authentication. When set, the built-in Chip
+    ///     Authentication is skipped (whatever `skipCA` says) and DG14 and the SOD are read even if they aren't in
+    ///     `tags`. The chip's answers are in `NFCPassportModel.chipAuthenticationProofResponses`.
+    ///   - customDisplayMessage: Return a replacement message, or `nil` to use the default description.
+    public func readPassport( accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, chipAuthChallengeProvider: ChipAuthChallengeProvider? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)? = nil) async throws -> NFCPassportModel {
+        prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, chipAuthChallengeProvider: chipAuthChallengeProvider, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: customDisplayMessage)
         tagReconnector = { [weak self] in
             guard let self else { throw NFCPassportReaderError.ConnectionError }
             return try await self.reconnectNFCTag()
@@ -185,7 +190,7 @@ public class PassportReader : NSObject {
     /// Reads a passport from an already connected ISO 7816 tag, without starting an NFC reader session.
     /// Intended for testing against chip simulators (for example PassportSim's apduServer reached through a
     /// socket-backed NFCISO7816Tag); real passports are read with readPassport(accessKey:...).
-    @available(*, deprecated, renamed: "readPassport(tag:accessKey:tags:aaChallenge:skipSecureElements:skipCA:skipPACE:useExtendedMode:)")
+    @available(*, deprecated, renamed: "readPassport(tag:accessKey:tags:aaChallenge:chipAuthChallengeProvider:skipSecureElements:skipCA:skipPACE:useExtendedMode:reconnect:)")
     public func readPassport( tag : NFCISO7816Tag, mrzKey : String, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false) async throws -> NFCPassportModel {
         try await readPassport(tag: tag, accessKey: .mrz(mrzKey), tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode)
     }
@@ -194,8 +199,8 @@ public class PassportReader : NSObject {
     /// Intended for testing against chip simulators; see readPassport(accessKey:...) for how the access key is used.
     /// - Parameter reconnect: Returns a newly connected tag after the link drops (for a simulator, a new
     ///   connection to the same chip), so connection recovery can be exercised. Nil: a dropped link ends the read.
-    public func readPassport( tag : NFCISO7816Tag, accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, reconnect : (() async throws -> NFCISO7816Tag)? = nil) async throws -> NFCPassportModel {
-        prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: nil)
+    public func readPassport( tag : NFCISO7816Tag, accessKey : PassportAccessKey, tags : [DataGroupId] = [], aaChallenge: [UInt8]? = nil, chipAuthChallengeProvider: ChipAuthChallengeProvider? = nil, skipSecureElements : Bool = true, skipCA : Bool = false, skipPACE : Bool = false, useExtendedMode : Bool = false, reconnect : (() async throws -> NFCISO7816Tag)? = nil) async throws -> NFCPassportModel {
+        prepareRead(accessKey: accessKey, tags: tags, aaChallenge: aaChallenge, chipAuthChallengeProvider: chipAuthChallengeProvider, skipSecureElements: skipSecureElements, skipCA: skipCA, skipPACE: skipPACE, useExtendedMode: useExtendedMode, customDisplayMessage: nil)
         tagReconnector = reconnect
         let tagReader = makeTagReader(tag: tag)
         tracer.emit(.info, "Tag connected (no NFC session)", detail: "Initially selected AID \(tag.initialSelectedAID)")
@@ -209,11 +214,12 @@ public class PassportReader : NSObject {
         }
     }
 
-    private func prepareRead( accessKey : PassportAccessKey, tags : [DataGroupId], aaChallenge: [UInt8]?, skipSecureElements : Bool, skipCA : Bool, skipPACE : Bool, useExtendedMode : Bool, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)?) {
+    private func prepareRead( accessKey : PassportAccessKey, tags : [DataGroupId], aaChallenge: [UInt8]?, chipAuthChallengeProvider: ChipAuthChallengeProvider?, skipSecureElements : Bool, skipCA : Bool, skipPACE : Bool, useExtendedMode : Bool, customDisplayMessage : ((NFCViewDisplayMessage) -> String?)?) {
         
         self.passport = NFCPassportModel()
         self.accessKey = accessKey
         self.aaChallenge = aaChallenge
+        self.chipAuthChallengeProvider = chipAuthChallengeProvider
         self.skipCA = skipCA
         self.skipPACE = skipPACE
         self.useExtendedMode = useExtendedMode
@@ -482,6 +488,7 @@ extension PassportReader {
                 }
                 try await readDataGroups(tagReader: tagReader)
                 try await doActiveAuthenticationIfNeccessary(tagReader : tagReader)
+                try await doBackendChipAuthenticationIfNeccessary(tagReader : tagReader)
                 break
             } catch where isNFCLinkLoss(error) {
                 recoveries += 1
@@ -643,6 +650,33 @@ extension PassportReader {
     }
     
 
+    /// Chip Authentication for a backend. Runs last: the new session keys are only known to the backend, so nothing else
+    /// can be read afterwards on this connection.
+    func doBackendChipAuthenticationIfNeccessary( tagReader : TagReader ) async throws {
+        guard let chipAuthChallengeProvider else { return }
+
+        guard let dg14 = passport.getDataGroup(.DG14) as? DataGroup14 else {
+            tracer.emit(.info, "Backend Chip Authentication skipped: no DG14")
+            return
+        }
+        let caHandler = ChipAuthenticationHandler(dg14: dg14, tagReader: tagReader)
+        guard caHandler.isChipAuthenticationSupported else {
+            tracer.emit(.info, "Backend Chip Authentication skipped: DG14 has no Chip Authentication key")
+            return
+        }
+
+        tracer.emit(.info, "Backend Chip Authentication: requesting a challenge")
+        let challenge = try await chipAuthChallengeProvider(passport)
+        do {
+            passport.chipAuthenticationProofResponses = try await caHandler.doChipAuthentication(with: challenge)
+            tracer.emit(.info, "Backend Chip Authentication: proof received")
+        } catch let error as NFCPassportReaderError {
+            // The chip answered and refused. A dropped link is a CoreNFC error and is recovered in startReading.
+            tracer.emit(.error, "Backend Chip Authentication failed: \(error.localizedDescription)")
+            throw NFCPassportReaderError.ChipAuthenticationFailed
+        }
+    }
+
     func doBACAuthentication(tagReader : TagReader) async throws {
         self.currentlyReadingDataGroup = nil
 
@@ -696,7 +730,7 @@ extension PassportReader {
 
         if DGsToRead.contains( .DG14 ) {
 
-            if !skipCA {
+            if !skipCA && chipAuthChallengeProvider == nil {
                 // If we have been explicitly asked to read DG14 and we will be remove it from the list as we are reading it now.
                 DGsToRead.removeAll { $0 == .DG14 }
 
@@ -720,7 +754,8 @@ extension PassportReader {
         }
 
         if self.readAllDatagroups != true {
-            DGsToRead = DGsToRead.filter { dataGroupsToRead.contains($0) }
+            let neededByBackend : [DataGroupId] = chipAuthChallengeProvider == nil ? [] : [.SOD, .DG14]
+            DGsToRead = DGsToRead.filter { dataGroupsToRead.contains($0) || neededByBackend.contains($0) }
         }
         for dgId in DGsToRead where passport.dataGroupsRead[dgId] == nil {
             self.updateReaderSessionMessage( alertMessage: NFCViewDisplayMessage.readingDataGroupProgress(dgId, 0) )
