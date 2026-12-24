@@ -40,7 +40,8 @@ public class DataGroup11 : DataGroup {
                 otherNames = try parseOtherNames()
                 continue
             }
-            let val = try String( bytes:getNextValue(), encoding:.utf8)
+            let bytes = try getNextValue()
+            let val = String( bytes:bytes, encoding:.utf8)
             if tag == 0x5F0E {
                 fullName = val
             } else if tag == 0x5F10 {
@@ -48,7 +49,8 @@ public class DataGroup11 : DataGroup {
             } else if tag == 0x5F11 {
                 placeOfBirth = val
             } else if tag == 0x5F2B {
-                dateOfBirth = val
+                // Usually 8 characters, but some documents store it as 4 BCD bytes
+                dateOfBirth = bytes.count == 4 ? binToHexRep(bytes) : val
             } else if tag == 0x5F42 {
                 address = val
             } else if tag == 0x5F12 {

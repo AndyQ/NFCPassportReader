@@ -96,6 +96,16 @@ final class DataGroupParsingTests: XCTestCase {
         }
     }
 
+    func testDatagroup11BCDDateOfBirth() throws {
+        // Same as above, with the date of birth as 4 BCD bytes
+        let dg11Val = hexRepToBin("6B2C5C065F0E5F2B5F115F0E0C546573743C3C5465737465725F2B04197012015F110B4E6F727468616D70746F6E")
+        let dg11 = try XCTUnwrap(try DataGroupParser().parseDG(data: dg11Val) as? DataGroup11)
+
+        XCTAssertEqual( dg11.fullName, "Test<<Tester" )
+        XCTAssertEqual( dg11.dateOfBirth, "19701201" )
+        XCTAssertEqual( dg11.placeOfBirth, "Northampton" )
+    }
+
     func testDatagroup11OtherNames() throws {
         // Full name, two other names (A0: count 02, then 5F0F for each), personal number
         let dg11Val = hexRepToBin("6B3D5C055F0EA05F105F0E0B42524F574E3C3C4A414E45A01D0201025F0F0B534D4954483C3C4A414E455F0F09444F453C3C4A414E455F1006313233343536")
