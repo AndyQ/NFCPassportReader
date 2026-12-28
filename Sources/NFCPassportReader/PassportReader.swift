@@ -43,6 +43,7 @@ extension PassportReaderTrackingDelegate {
 public class PassportReader : NSObject {
     private typealias NFCCheckedContinuation = CheckedContinuation<NFCPassportModel, Error>
     private var nfcContinuation: NFCCheckedContinuation?
+    private let nfcContinuationLock = NSLock()
 
     public weak var trackingDelegate: PassportReaderTrackingDelegate?
 
@@ -178,8 +179,18 @@ public class PassportReader : NSObject {
         }
         
         return try await withCheckedThrowingContinuation({ (continuation: NFCCheckedContinuation) in
-            self.nfcContinuation = continuation
+            nfcContinuationLock.lock()
+            nfcContinuation = continuation
+            nfcContinuationLock.unlock()
         })
+    }
+
+    private func finishRead(_ result: Result<NFCPassportModel, Error>) {
+        nfcContinuationLock.lock()
+        let continuation = nfcContinuation
+        nfcContinuation = nil
+        nfcContinuationLock.unlock()
+        continuation?.resume(with: result)
     }
 
     /// Reads a passport from an already connected ISO 7816 tag, without starting an NFC reader session.
@@ -275,9 +286,6 @@ extension PassportReader : NFCTagReaderSessionDelegate {
             self.readerSession?.invalidate()
             self.readerSession = nil
 
-            // A recovery waiting for the document can't succeed now: let the read fail.
-            self.resumeReconnect(.failure(error))
-
             if let readerError = error as? NFCReaderError, readerError.code == NFCReaderError.readerSessionInvalidationErrorUserCanceled
                 && self.shouldNotReportNextReaderSessionInvalidationErrorUserCanceled {
 
@@ -300,9 +308,11 @@ extension PassportReader : NFCTagReaderSessionDelegate {
                 } else {
                     PassportLog.passportReader.error( "tagReaderSession:didInvalidateWithError - Received error - \(error.localizedDescription)" )
                 }
-                nfcContinuation?.resume(throwing: userError)
-                nfcContinuation = nil
+                finishRead(.failure(userError))
             }
+
+            // A recovery waiting for the document can't succeed now: let the read fail.
+            self.resumeReconnect(.failure(error))
         }
     }
     
@@ -359,8 +369,7 @@ extension PassportReader : NFCTagReaderSessionDelegate {
                     }
 
                     let passportModel = try await self.startReading( tagReader : tagReader)
-                    nfcContinuation?.resume(returning: passportModel)
-                    nfcContinuation = nil
+                    finishRead(.success(passportModel))
                 } catch let error as NFCPassportReaderError {
                     let errorMessage = NFCViewDisplayMessage.error(error)
                     self.invalidateSession(errorMessage: errorMessage, error: error)
@@ -824,8 +833,7 @@ extension PassportReader {
         // session). The real error is reported back with the call to the completed handler
         self.shouldNotReportNextReaderSessionInvalidationErrorUserCanceled = true
         self.readerSession?.invalidate(errorMessage: displayMessage(for: errorMessage))
-        nfcContinuation?.resume(throwing: error)
-        nfcContinuation = nil
+        finishRead(.failure(error))
     }
     
     internal func addDatagroupsToRead(com: COM, to DGsToRead: inout [DataGroupId]) {
