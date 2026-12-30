@@ -26,6 +26,8 @@ final class SettingsStore: ObservableObject {
         static let dateOfExpiry = "dateOfExpiry"
         static let useCAN = "useCAN"
         static let can = "can"
+        static let connectionRecoveryAttempts = "connectionRecoveryAttempts"
+        static let simulateLinkLossAtCommands = "simulateLinkLossAtCommands"
     }
     
     private var cancellable: Cancellable?
@@ -45,7 +47,9 @@ final class SettingsStore: ObservableObject {
         Keys.dateOfBirth,
         Keys.dateOfExpiry,
         Keys.useCAN,
-        Keys.can
+        Keys.can,
+        Keys.connectionRecoveryAttempts,
+        Keys.simulateLinkLossAtCommands
     ]
     
     let objectWillChange = PassthroughSubject<Void, Never>()
@@ -68,6 +72,8 @@ final class SettingsStore: ObservableObject {
             Keys.dateOfExpiry: Date().timeIntervalSince1970,
             Keys.useCAN: false,
             Keys.can: "",
+            Keys.connectionRecoveryAttempts: 3,
+            Keys.simulateLinkLossAtCommands: "",
         ])
 
         // Ignore unrelated UserDefaults changes, such as the trace view's AppStorage filters.
@@ -141,6 +147,26 @@ final class SettingsStore: ObservableObject {
     var can: String {
         set { defaults.set(newValue, forKey: Keys.can) }
         get { defaults.string(forKey: Keys.can) ?? "" }
+    }
+
+    /// How many times a read reconnects after the link to the chip drops (PassportReader.connectionRecoveryAttempts).
+    var connectionRecoveryAttempts: Int {
+        set { defaults.set(newValue, forKey: Keys.connectionRecoveryAttempts) }
+        get { defaults.integer(forKey: Keys.connectionRecoveryAttempts) }
+    }
+
+    /// Comma-separated APDU numbers at which a DEBUG build pretends the link dropped, e.g. "40, 120".
+    var simulateLinkLossAtCommands: String {
+        set { defaults.set(newValue, forKey: Keys.simulateLinkLossAtCommands) }
+        get { defaults.string(forKey: Keys.simulateLinkLossAtCommands) ?? "" }
+    }
+
+    /// `simulateLinkLossAtCommands` as command numbers (anything that isn't a positive number is ignored).
+    var simulatedLinkLossCommands: Set<Int> {
+        Set(simulateLinkLossAtCommands
+            .split(whereSeparator: { $0 == "," || $0 == " " })
+            .compactMap { Int($0) }
+            .filter { $0 > 0 })
     }
 
     var dateOfBirth: Date {

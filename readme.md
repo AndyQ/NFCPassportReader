@@ -56,6 +56,14 @@ e.g.
 let passport = try await passportReader.readPassport(accessKey: .mrz(mrzKey), tags: [.COM, .DG1, .DG2])
 ```
 
+### Retrying when connection lost
+
+Its now possible to retry a connection if for some reason the phone loses contact with the chip.
+Setting `connectionRecoveryAttempts` on the PassportReader to a value says how many times it can retry re-connecting to the passport. It defaults to 3 retries.
+Each reconnect will re-establish secure connections (as the passport thinks its a new session) but should continue readng from where the last read failed from.
+
+You can also set the time between reconnects using the `reconnectTimeout` parameter ion PassportReader. This defaults to 10 seconds.
+
 ### Reading with the CAN
 
 Documents that support PACE can also be unlocked with the Card Access Number (CAN), the number (usually 6 digits) printed on

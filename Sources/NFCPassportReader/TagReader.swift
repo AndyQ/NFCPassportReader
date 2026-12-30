@@ -23,10 +23,30 @@ public class TagReader {
     /// The last file selected, for READ BINARY trace summaries.
     private var currentFile : String?
 
+    /// The file being read when the link last dropped, so a read on a new connection can carry on from the
+    /// same offset instead of starting the file again. Cleared once the file has been read in full.
+    private var partialRead : (fileTag: [UInt8], data: [UInt8], total: Int)?
+
+    /// Number of APDUs sent on this reader, across reconnections (GET RESPONSE follow-ups not counted).
+    private(set) var commandCount = 0
+
+    #if DEBUG
+    /// 1-based command numbers (see `commandCount`) that fail as if the chip had stopped answering,
+    /// instead of being sent. Testing only: lets connection recovery be exercised without moving the document.
+    var simulateLinkLossAtCommands : Set<Int> = []
+    #endif
+
     init( tag: NFCISO7816Tag ) {
         self.tag = tag
     }
-    
+
+    /// Carries on with a newly connected tag after the link dropped. The chip has to be authenticated
+    /// again (BAC or PACE), so the old secure messaging session is discarded.
+    func reconnected( to newTag: NFCISO7816Tag ) {
+        tag = newTag
+        secureMessaging = nil
+    }
+
     func overrideDataAmountToRead( newAmount : Int ) {
         maxDataLengthToRead = newAmount
     }
@@ -173,22 +193,38 @@ public class TagReader {
 
     func selectFileAndRead( tag: [UInt8]) async throws -> [UInt8] {
         var resp = try await selectFile(tag: tag )
-            
-        // Read first 4 bytes of header to see how big the data structure is
-        guard let readHeaderCmd = NFCISO7816APDU(data:Data([0x00, 0xB0, 0x00, 0x00, 0x00, 0x00,0x04])) else {
-            throw NFCPassportReaderError.UnexpectedError
-        }
-        resp = try await self.send( cmd: readHeaderCmd )
 
-        // Header looks like:  <tag><length of data><nextTag> e.g.60145F01 -
-        // the total length is the 2nd value plus the two header 2 bytes
-        // We've read 4 bytes so we now need to read the remaining bytes from offset 4
-        let (len, o) = try! asn1Length([UInt8](resp.data[1..<4]))
-        var remaining = Int(len)
-        var amountRead = o + 1
-        
-        var data = [UInt8](resp.data[..<amountRead])
-        
+        var remaining : Int
+        var amountRead : Int
+        var data : [UInt8]
+
+        if let partial = partialRead, partial.fileTag == tag {
+            // The link dropped part-way through this file: the bytes already read are still valid, so carry on
+            // from where we stopped (the file has just been selected again under the new secure messaging session).
+            data = partial.data
+            amountRead = data.count
+            remaining = partial.total - amountRead
+            tracer?.emit(.info, "Resuming \(currentFile ?? "file") at offset \(amountRead) of \(partial.total)")
+        } else {
+            partialRead = nil
+
+            // Read first 4 bytes of header to see how big the data structure is
+            guard let readHeaderCmd = NFCISO7816APDU(data:Data([0x00, 0xB0, 0x00, 0x00, 0x00, 0x00,0x04])) else {
+                throw NFCPassportReaderError.UnexpectedError
+            }
+            resp = try await self.send( cmd: readHeaderCmd )
+
+            // Header looks like:  <tag><length of data><nextTag> e.g.60145F01 -
+            // the total length is the 2nd value plus the two header 2 bytes
+            // We've read 4 bytes so we now need to read the remaining bytes from offset 4
+            let (len, o) = try! asn1Length([UInt8](resp.data[1..<4]))
+            remaining = Int(len)
+            amountRead = o + 1
+
+            data = [UInt8](resp.data[..<amountRead])
+            partialRead = (fileTag: tag, data: data, total: amountRead + remaining)
+        }
+
         PassportLog.tagReader.debug( "TagReader - Number of data bytes to read - \(remaining)" )
         
         var readAmount : Int = maxDataLengthToRead
@@ -218,12 +254,14 @@ public class TagReader {
                 redactedMessage: "Data group response received"
             )
             data += resp.data
-            
+            partialRead?.data = data
+
             remaining -= resp.data.count
             amountRead += resp.data.count
             PassportLog.tagReader.debug( "TagReader - Amount of data left to read - \(remaining)" )
         }
-        
+
+        partialRead = nil
         return data
     }
 
@@ -289,8 +327,15 @@ public class TagReader {
         tracer?.emit(.command, describe(cmd), wire: encode(toSend), plain: secureMessaging != nil ? encode(cmd) : nil,
                      component: .tagReader, sensitive: true)
 
+        commandCount += 1
         var (data, sw1, sw2): (Data, UInt8, UInt8)
         do {
+            #if DEBUG
+            if simulateLinkLossAtCommands.contains(commandCount) {
+                tracer?.emit(.error, "Simulating link loss at command \(commandCount)")
+                throw NFCReaderError(.readerTransceiveErrorTagResponseError)
+            }
+            #endif
             (data, sw1, sw2) = try await tag.sendCommand(apdu: toSend)
         } catch {
             tracer?.emit(.error, "Transmit failed: \(error.localizedDescription)")

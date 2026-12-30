@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import CoreNFC
 import NFCPassportReader
 
 struct PassportSimReadView: View {
@@ -86,6 +87,12 @@ struct PassportSimReadView: View {
         let skipPACE = settings.skipPACE
         let skipCA = settings.skipCA
         let useCAN = self.useCAN
+        
+        passportReader.connectionRecoveryAttempts = settings.connectionRecoveryAttempts
+        #if DEBUG
+        passportReader.simulateLinkLossAtCommands = settings.simulatedLinkLossCommands
+        #endif
+
         Task {
             do {
                 // Passive Authentication against the bundled master list plus PassportSim's CSCA and link certificate
@@ -101,7 +108,13 @@ struct PassportSimReadView: View {
                 } else {
                     accessKey = .mrz(mrzKey)
                 }
-                let passport = try await passportReader.readPassport(tag: tag, accessKey: accessKey, skipCA: skipCA, skipPACE: skipPACE)
+                // A dropped link reconnects with a new connection to the same profile (a fresh chip session)
+                let reconnect: () async throws -> NFCISO7816Tag = {
+                    let newTag = try PassportSimTag(host: host, port: portNumber)
+                    _ = try newTag.selectProfile(preset)
+                    return newTag
+                }
+                let passport = try await passportReader.readPassport(tag: tag, accessKey: accessKey, skipCA: skipCA, skipPACE: skipPACE, reconnect: reconnect)
                 await MainActor.run {
                     reading = false
                     presentationMode.wrappedValue.dismiss()
@@ -110,7 +123,7 @@ struct PassportSimReadView: View {
             } catch {
                 await MainActor.run {
                     reading = false
-                    self.error = error.localizedDescription
+                    self.error = error.readFailureDescription
                 }
             }
         }
